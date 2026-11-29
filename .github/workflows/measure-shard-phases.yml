@@ -1,0 +1,128 @@
+# Temporary measurement workflow for the fork only. Do not merge.
+#
+# It runs the same steps as the `unit-tests` job in `ci.yml`, two times for
+# each of the 4 shards, and records the time of each phase for every test
+# file. The data decides how to weight the heavy files in a duration-balanced
+# shard split.
+name: measure shard phases
+
+on:
+  push:
+    branches: [measure/shard-phases]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [a, b]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          fetch-depth: 0
+
+      - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1
+        with:
+          node-version: "24"
+          cache: true
+          run-install: false
+
+      - run: vp install --frozen-lockfile
+      - run: vp run build
+      - name: install zsh for the paste harness
+        timeout-minutes: 12
+        run: |
+          if ! { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }; then
+            echo "::warning::apt could not install zsh; falling back to Homebrew"
+            /home/linuxbrew/.linuxbrew/bin/brew install zsh
+            sudo ln -sf /home/linuxbrew/.linuxbrew/bin/zsh /usr/local/bin/zsh
+          fi
+          zsh -f -c 'exit 0'
+
+      - name: record the runner
+        run: |
+          {
+            echo "nproc=$(nproc)"
+            lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core)'
+            free -m | head -2
+          } > "$RUNNER_TEMP/runner.txt"
+          cat "$RUNNER_TEMP/runner.txt"
+
+      - name: write the phase reporter
+        run: |
+          cat > "$RUNNER_TEMP/phase-reporter.mjs" <<'EOF'
+          import { writeFileSync } from 'node:fs';
+          import { relative } from 'node:path';
+
+          const t0 = Date.now();
+          const rows = new Map();
+
+          function row(m) {
+            const file = relative(m.project.config.root, m.moduleId);
+            let r = rows.get(file);
+            if (!r) {
+              r = { file };
+              rows.set(file, r);
+            }
+            return r;
+          }
+
+          export default class PhaseReporter {
+            onTestModuleQueued(m) {
+              row(m).queued = Date.now() - t0;
+            }
+            onTestModuleStart(m) {
+              row(m).start = Date.now() - t0;
+            }
+            onTestModuleEnd(m) {
+              const r = row(m);
+              r.end = Date.now() - t0;
+              const d = m.diagnostic();
+              r.env = d.environmentSetupDuration;
+              r.prepare = d.prepareDuration;
+              r.collect = d.collectDuration;
+              r.setup = d.setupDuration;
+              r.tests = d.duration;
+              r.worker = d.concurrencyId;
+              r.state = m.state();
+            }
+            onTestRunEnd(_modules, _errors, reason) {
+              const out = process.env.PHASE_REPORT_FILE;
+              if (!out) return;
+              writeFileSync(out, JSON.stringify({ t0, end: Date.now() - t0, reason, rows: [...rows.values()] }));
+            }
+          }
+          EOF
+
+      # The step exits 0 even if tests fail, so the upload step always runs.
+      # The real exit code is in the artifact.
+      - name: unit tests
+        run: |
+          set +e
+          start=$(date +%s)
+          vp run test --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter="$RUNNER_TEMP/phase-reporter.mjs" 2>&1 | tee "$RUNNER_TEMP/unit-test.log"
+          code=${PIPESTATUS[0]}
+          echo "exit=${code} start=${start} end=$(date +%s)" > "$RUNNER_TEMP/step.txt"
+          cat "$RUNNER_TEMP/step.txt"
+        env:
+          CDKD_EXPECT_DIST: "1"
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
+          PHASE_REPORT_FILE: ${{ runner.temp }}/phases.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: phases-${{ matrix.rep }}-${{ matrix.shard }}-attempt${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/phases.json
+            ${{ runner.temp }}/unit-test.log
+            ${{ runner.temp }}/step.txt
+            ${{ runner.temp }}/runner.txt
+          retention-days: 14
