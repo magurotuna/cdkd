@@ -5,6 +5,8 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin, type ViteBuilder } from 'vite-plus';
 
+import { BalancedSequencer } from './tests/balanced-sequencer.ts';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const pkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as {
@@ -147,6 +149,9 @@ export default defineConfig({
     },
     include: ['tests/**/*.test.ts', 'src/**/*.test.ts'],
     exclude: ['node_modules', 'dist'],
+    // With `--shard` (the CI `unit-tests` jobs), the slowest files are split by
+    // time and start first. See `tests/balanced-sequencer.ts`.
+    sequence: { sequencer: BalancedSequencer },
     typecheck: {
       enabled: true,
       checker: 'tsc',
